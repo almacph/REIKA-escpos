@@ -291,8 +291,37 @@ impl std::fmt::Display for AppError {
 - **THEN** returns HTTP 400 with `"Invalid input: {details}"`
 
 #### Scenario: Printer error
-- **WHEN** printer operation fails after retries
+- **WHEN** a printer operation fails during its single attempt
 - **THEN** returns HTTP 500 with `"Printer error: {details}"`
+- **AND** it does not imply that the printer received no bytes or produced no paper
+
+### Requirement: Phase-aware Print Failure Details
+
+For a printer I/O failure during POST `/print` or POST `/print/reprint`, the response SHALL preserve the existing `is_connected` and `error` fields and include a `print_failure` object with the generated print ID, failure phase, completed command count, total command count, and a conservative `content_may_have_printed` boolean. A command index and command name MAY be included when the failure occurs while executing a command. The object SHALL NOT include receipt contents or raw command parameters.
+
+#### Scenario: Final cutter transfer fails
+- **WHEN** all commands in the submitted receipt have completed but the final cut fails
+- **THEN** the HTTP error includes `phase: "cut"`, the print ID, and completed/total command counts
+- **AND** `content_may_have_printed` is true
+- **AND** the service does not replay the submitted command stream
+
+#### Scenario: Command transfer fails
+- **WHEN** a command fails during a print attempt
+- **THEN** the HTTP error identifies the command index and execution phase
+- **AND** `content_may_have_printed` is conservatively true
+- **AND** the error details contain no receipt text or command parameters
+
+### Requirement: Build Identity in Diagnostics
+
+GET `/health` and the diagnostic export SHALL report the service version, full source commit, and build-tree cleanliness (`true`, `false`, or `null` when Git metadata is unavailable). The health response SHALL remain a liveness response and SHALL NOT perform printer I/O.
+
+#### Scenario: Release build identity
+- **WHEN** a clean source revision is built
+- **THEN** `/health` and the diagnostic export identify its full commit and report `build_dirty: false`
+
+#### Scenario: Local modified build
+- **WHEN** the service is built with local source changes
+- **THEN** diagnostics report the base commit and `build_dirty: true`
 
 ---
 
@@ -455,7 +484,7 @@ POST /print and POST /print/reprint SHALL validate complete command payloads bef
 |------|---------|-----------|
 | 200 | OK | Successful operation (including offline status check) |
 | 400 | Bad Request | Invalid JSON, missing fields, unknown command |
-| 500 | Internal Server Error | Printer error, USB failure (rare - retry usually succeeds) |
+| 500 | Internal Server Error | Printer I/O failure; output may be partial or complete and the request is not replayed |
 
 ### CORS Headers
 

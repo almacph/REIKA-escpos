@@ -15,6 +15,14 @@ The system SHALL execute each accepted print operation at most once after it beg
 #### Scenario: Ambiguous print failure returns without replay
 - **WHEN** a print attempt fails with a non-input printer error
 - **THEN** the owner releases the failed transport, returns the error to the requester, and does not replay the accepted command stream
+- **AND** the failure response identifies the print ID, failure phase, and bounded completed/total command counts
+- **AND** it conservatively states whether print content may have reached the printer
+
+#### Scenario: Final cut fails after receipt commands
+- **WHEN** all receipt commands complete but the final cutter transfer fails
+- **THEN** the response identifies the `cut` phase and the completed command count
+- **AND** the response states that content may already have printed
+- **AND** the service does not resend the receipt commands or claim that no paper was produced
 
 #### Scenario: Background recovery after failed job
 - **WHEN** a print attempt fails and releases its owner

@@ -19,7 +19,10 @@ use super::sensor_reporter::SensorEvent;
 use super::usb_driver::{CustomUsbDriver, DeviceIdentity, UsbConfig};
 use crate::app::file_logger::record_diagnostic_event;
 use crate::error::AppError;
-use crate::models::{Command, Commands, JustifyMode, PrinterTestSchema, UnderlineMode};
+use crate::models::{
+    Command, Commands, JustifyMode, PrintFailureDetails, PrintFailurePhase, PrinterTestSchema,
+    UnderlineMode,
+};
 
 // Global counter for generating unique print IDs
 static PRINT_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -152,7 +155,7 @@ trait OwnerBackend: Send {
         commands: Vec<Command>,
         reprint: bool,
         print_id: String,
-    ) -> Result<(), PrinterError>;
+    ) -> Result<(), AppError>;
     fn print_test(
         &mut self,
         request: PrinterTestSchema,
@@ -243,12 +246,12 @@ impl OwnerBackend for RealOwnerBackend {
         commands: Vec<Command>,
         reprint: bool,
         print_id: String,
-    ) -> Result<(), PrinterError> {
+    ) -> Result<(), AppError> {
         let driver = self
             .driver
             .as_ref()
             .cloned()
-            .ok_or_else(|| PrinterError::Io("USB owner has no open driver".into()))?;
+            .ok_or_else(|| AppError::Internal("USB owner has no open driver".into()))?;
         if reprint {
             PrinterService::execute_reprint_inner(driver, commands, print_id)
         } else {
@@ -292,7 +295,7 @@ impl OwnerBackend for ConfiguredOwnerBackend {
         commands: Vec<Command>,
         reprint: bool,
         print_id: String,
-    ) -> Result<(), PrinterError> {
+    ) -> Result<(), AppError> {
         self.inner.print(commands, reprint, print_id)
     }
     fn print_test(
@@ -397,7 +400,7 @@ impl BlockingUsbWorker {
                                                 backoff,
                                             ),
                                         ) {
-                                            break Err(PrinterError::Io(
+                                            break Err(AppError::Internal(
                                                 "printer worker stopped".into(),
                                             ));
                                         }
@@ -437,9 +440,9 @@ impl BlockingUsbWorker {
                                             }
                                             break Ok(());
                                         }
-                                        Err(PrinterError::Input(message)) => {
+                                        Err(AppError::InvalidInput(message)) => {
                                             owner = Some(current);
-                                            break Err(PrinterError::Input(message));
+                                            break Err(AppError::InvalidInput(message));
                                         }
                                         Err(error) => {
                                             thread_publication.send_sensor_event(
@@ -466,7 +469,7 @@ impl BlockingUsbWorker {
                                 if let Ok(snapshot) = thread_health.read() {
                                     thread_publication.publish(&snapshot.refreshed(&SystemClock));
                                 }
-                                let _ = reply.send(result.map_err(AppError::from));
+                                let _ = reply.send(result);
                             } else {
                                 let _ = reply.send(Err(AppError::Internal(
                                     "printer transport unavailable".into(),
@@ -963,7 +966,7 @@ impl PrinterService {
         driver: CustomUsbDriver,
         commands: Vec<Command>,
         print_id: String,
-    ) -> Result<(), PrinterError> {
+    ) -> Result<(), AppError> {
         let start = Instant::now();
         let cmd_count = commands.len();
         log::info!(
@@ -1041,7 +1044,30 @@ impl PrinterService {
                         cmd_start.elapsed(),
                         e
                     );
-                    return Err(e);
+                    let is_cut = matches!(
+                        command,
+                        Command::Cut(_) | Command::PartialCut(_) | Command::PrintCut(_)
+                    );
+                    return Err(AppError::map_print_error(
+                        e,
+                        PrintFailureDetails {
+                            print_id: print_id.clone(),
+                            phase: if is_cut {
+                                PrintFailurePhase::Cut
+                            } else if matches!(command, Command::Init(_)) {
+                                PrintFailurePhase::Initialize
+                            } else {
+                                PrintFailurePhase::Command
+                            },
+                            completed_commands: idx,
+                            total_commands: cmd_count,
+                            command_index: Some(idx + 1),
+                            command: None,
+                            content_may_have_printed: idx > 0
+                                || (!matches!(command, Command::Init(_) | Command::Reset(_))
+                                    && !is_cut),
+                        },
+                    ));
                 }
             }
         }
@@ -1059,7 +1085,7 @@ impl PrinterService {
         driver: CustomUsbDriver,
         commands: Vec<Command>,
         print_id: String,
-    ) -> Result<(), PrinterError> {
+    ) -> Result<(), AppError> {
         let start = Instant::now();
         let cmd_count = commands.len();
         log::info!(
@@ -1071,7 +1097,20 @@ impl PrinterService {
         let mut printer = Printer::new(driver, Protocol::default(), None);
 
         log::debug!("execute_commands: Sending init...");
-        printer.init()?;
+        printer.init().map_err(|error| {
+            AppError::map_print_error(
+                error,
+                PrintFailureDetails {
+                    print_id: print_id.clone(),
+                    phase: PrintFailurePhase::Initialize,
+                    completed_commands: 0,
+                    total_commands: cmd_count,
+                    command_index: None,
+                    command: None,
+                    content_may_have_printed: false,
+                },
+            )
+        })?;
         log::debug!("execute_commands: Init OK");
 
         for (idx, command) in commands.iter().enumerate() {
@@ -1187,7 +1226,26 @@ impl PrinterService {
                         cmd_start.elapsed(),
                         e
                     );
-                    return Err(e);
+                    let is_cut = matches!(
+                        command,
+                        Command::Cut(_) | Command::PartialCut(_) | Command::PrintCut(_)
+                    );
+                    return Err(AppError::map_print_error(
+                        e,
+                        PrintFailureDetails {
+                            print_id: print_id.clone(),
+                            phase: if is_cut {
+                                PrintFailurePhase::Cut
+                            } else {
+                                PrintFailurePhase::Command
+                            },
+                            completed_commands: idx,
+                            total_commands: cmd_count,
+                            command_index: Some(idx + 1),
+                            command: Some(cmd_name.to_string()),
+                            content_may_have_printed: true,
+                        },
+                    ));
                 }
             }
         }
@@ -1197,7 +1255,20 @@ impl PrinterService {
             print_id
         );
         let cut_start = Instant::now();
-        printer.print_cut()?;
+        printer.print_cut().map_err(|error| {
+            AppError::map_print_error(
+                error,
+                PrintFailureDetails {
+                    print_id: print_id.clone(),
+                    phase: PrintFailurePhase::Cut,
+                    completed_commands: cmd_count,
+                    total_commands: cmd_count,
+                    command_index: None,
+                    command: None,
+                    content_may_have_printed: cmd_count > 0,
+                },
+            )
+        })?;
         log::debug!(
             "[print_id={}] execute_commands: print_cut OK in {:?}",
             print_id,
@@ -1252,7 +1323,8 @@ impl PrinterService {
                 Command::Writeln("Hello world - Normal".to_string()),
                 Command::PrintCut(None),
             ];
-            Self::execute_commands_inner(driver.clone(), test_commands, print_id.clone())?;
+            Self::execute_commands_inner(driver.clone(), test_commands, print_id.clone())
+                .map_err(AppError::into_printer_error)?;
         }
 
         if !request.test_line().is_empty() {
@@ -1260,7 +1332,8 @@ impl PrinterService {
                 Command::Writeln(request.test_line().to_string()),
                 Command::PrintCut(None),
             ];
-            Self::execute_commands_inner(driver, line_commands, print_id)?;
+            Self::execute_commands_inner(driver, line_commands, print_id)
+                .map_err(AppError::into_printer_error)?;
         }
 
         Ok(())
@@ -1327,7 +1400,7 @@ mod owner_tests {
             _commands: Vec<Command>,
             _reprint: bool,
             _print_id: String,
-        ) -> Result<(), PrinterError> {
+        ) -> Result<(), AppError> {
             assert_eq!(self.active.fetch_add(1, Ordering::SeqCst), 0);
             self.events.lock().unwrap().push("write-start");
             std::thread::sleep(Duration::from_millis(100));
@@ -1494,7 +1567,7 @@ mod owner_tests {
             _commands: Vec<Command>,
             _reprint: bool,
             _print_id: String,
-        ) -> Result<(), PrinterError> {
+        ) -> Result<(), AppError> {
             self.started.store(true, Ordering::Release);
             while !self.release.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1527,7 +1600,7 @@ mod owner_tests {
             _commands: Vec<Command>,
             _reprint: bool,
             _print_id: String,
-        ) -> Result<(), PrinterError> {
+        ) -> Result<(), AppError> {
             Ok(())
         }
 
@@ -1739,8 +1812,8 @@ mod owner_tests {
             _commands: Vec<Command>,
             _reprint: bool,
             _print_id: String,
-        ) -> Result<(), PrinterError> {
-            Err(PrinterError::Io("fake transfer failure".into()))
+        ) -> Result<(), AppError> {
+            Err(AppError::PrinterError("fake transfer failure".into()))
         }
         fn print_test(
             &mut self,
@@ -1794,9 +1867,11 @@ mod owner_tests {
             _commands: Vec<Command>,
             _reprint: bool,
             _print_id: String,
-        ) -> Result<(), PrinterError> {
+        ) -> Result<(), AppError> {
             self.prints.fetch_add(1, Ordering::SeqCst);
-            Err(PrinterError::Io("ambiguous fake write failure".into()))
+            Err(AppError::PrinterError(
+                "ambiguous fake write failure".into(),
+            ))
         }
 
         fn print_test(

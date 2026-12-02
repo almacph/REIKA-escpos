@@ -212,6 +212,8 @@ pub fn diagnostic_export() -> String {
         .unwrap_or_default();
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "build_commit": env!("REIKA_BUILD_COMMIT"),
+        "build_dirty": env!("REIKA_BUILD_DIRTY").parse::<bool>().ok(),
         "storage_mode": mode,
         "state_dir": StateDirectory::resolve().root(),
         "events": events,

@@ -30,6 +30,8 @@ pub async fn handle_health() -> Result<impl Reply, Infallible> {
     let response = HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
+        build_commit: env!("REIKA_BUILD_COMMIT"),
+        build_dirty: env!("REIKA_BUILD_DIRTY").parse().ok(),
         uptime_seconds: crate::server::uptime_seconds(),
     };
     Ok(warp::reply::with_status(json(&response), StatusCode::OK))
