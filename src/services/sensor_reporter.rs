@@ -25,6 +25,10 @@ pub struct SensorReporter {
 
 impl SensorReporter {
     pub fn new(api_key: String, server_url: String) -> Option<Self> {
+        // Settings are often pasted from a device record; strip accidental
+        // surrounding whitespace before using the key as an HTTP header.
+        let api_key = api_key.trim().to_owned();
+        let server_url = server_url.trim().trim_end_matches('/').to_owned();
         if api_key.is_empty() {
             return None;
         }
@@ -36,11 +40,7 @@ impl SensorReporter {
 
         match client {
             Ok(client) => {
-                log::info!(
-                    "SensorReporter initialized: server_url={}, api_key={}...",
-                    server_url,
-                    &api_key[..api_key.len().min(4)]
-                );
+                log::info!("SensorReporter initialized: server_url={}", server_url);
                 Some(Self {
                     client,
                     api_key,
@@ -70,29 +70,67 @@ impl SensorReporter {
         let url = format!("{}/api/sensors/report", self.server_url);
         log::debug!("SensorReporter: Reporting value={} to {}", value, url);
 
-        let result = self
-            .client
-            .post(&url)
-            .header("X-Sensor-Key", &self.api_key)
-            .json(&serde_json::json!({ "value": value }))
-            .send()
-            .await;
+        // A 429 explicitly means this request was not accepted, so bounded
+        // retries cannot duplicate an accepted sensor event. Other failures
+        // remain single-attempt because delivery may be ambiguous.
+        const MAX_RATE_LIMIT_RETRIES: usize = 2;
+        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            let result = self
+                .client
+                .post(&url)
+                .header("X-Sensor-Key", &self.api_key)
+                .json(&serde_json::json!({ "value": value }))
+                .send()
+                .await;
 
-        match result {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    log::debug!("SensorReporter: Report OK (status={})", status);
-                } else {
-                    log::warn!(
-                        "SensorReporter: Report returned non-success status={} for value={}",
-                        status,
-                        value
-                    );
+            match result {
+                Ok(response) if response.status().is_success() => {
+                    log::debug!("SensorReporter: Report OK (status={})", response.status());
+                    return;
                 }
-            }
-            Err(e) => {
-                log::warn!("SensorReporter: Failed to report value={}: {:?}", value, e);
+                Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    if attempt == MAX_RATE_LIMIT_RETRIES {
+                        log::warn!("SensorReporter: Report rate-limited after bounded retries");
+                        return;
+                    }
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| Duration::from_millis(250 * (attempt as u64 + 1)))
+                        .min(Duration::from_secs(2));
+                    log::warn!(
+                        "SensorReporter: Report rate-limited; retry {}/{} after {:?}",
+                        attempt + 1,
+                        MAX_RATE_LIMIT_RETRIES,
+                        retry_after,
+                    );
+                    tokio::time::sleep(retry_after).await;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    if status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN
+                    {
+                        log::warn!(
+                            "SensorReporter: API rejected the configured sensor key (status={}); check REIKA Integration settings",
+                            status
+                        );
+                    } else {
+                        log::warn!("SensorReporter: Report returned status={}", status);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "SensorReporter: Failed to report value={}: {:?}",
+                        value,
+                        error
+                    );
+                    return;
+                }
             }
         }
     }
