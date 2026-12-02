@@ -48,22 +48,18 @@ src/
 
 ## Requirements
 
-- Rust 1.85+
+- Rust 1.95.0
 - Windows 10/11 x64: signed REIKA Setup EXE (development ZIP remains available)
 
 ## Building
 
 ```bash
-# Linux (native)
-cargo build --release
-
-# Windows (cross-compile from Linux)
-rustup target add x86_64-pc-windows-gnu
-sudo apt install mingw-w64
-cargo build --release --target x86_64-pc-windows-gnu
+# Build the Windows x64 service and portable package
+bash ./build-windows.sh
 ```
 
-Output: `target/release/reika-escpos` or `target/x86_64-pc-windows-gnu/release/reika-escpos.exe`
+Output: `target/x86_64-pc-windows-gnu/release/reika-escpos.exe` and
+`target/x86_64-pc-windows-gnu/release/reika-escpos.zip`.
 
 ## Windows Setup and USB Driver
 
